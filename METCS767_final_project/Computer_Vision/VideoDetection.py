@@ -1,10 +1,15 @@
+# YOLO_small (version 1) object detection on a video file, written with tensorflow 1. Used in the METCS767 final project
+# Run: python VideoDetection.py -fromfile video.mp4, needs weights/YOLO_small.ckpt which is not in the repo
+# Options: -fromfile -tofile_img -tofile_txt -imshow 0/1 -disp_console 0/1
 import numpy as np
 import tensorflow as tf
 import cv2
 import time
 import sys
 
+# The network, the reading of the video and the drawing of the boxes
 class YOLO_TF:
+	# Default values, changed by the command line options
 	fromfile = None
 	tofile_img = 'test/output.jpg'
 	tofile_txt = 'test/output.txt'
@@ -13,21 +18,28 @@ class YOLO_TF:
 	filewrite_txt = False
 	disp_console = True
 	weights_file = 'weights/YOLO_small.ckpt'
+	# Slope of the leaky relu for the negative values
 	alpha = 0.1
+	# Minimum score to keep a box
 	threshold = 0.2
+	# Two boxes with an intersection over union above 50% are the same object
 	iou_threshold = 0.5
+	# The 20 classes of the PASCAL VOC dataset, 2 boxes per cell and a grid of 7 x 7 cells
 	num_class = 20
 	num_box = 2
 	grid_size = 7
 	classes =  ["aeroplane", "bicycle", "bird", "boat", "bottle", "bus", "car", "cat", "chair", "cow", "diningtable", "dog", "horse", "motorbike", "person", "pottedplant", "sheep", "sofa", "train","tvmonitor"]
 
+	# Replaced by the size of each frame in detect_from_cvmat
 	w_img = 640
 	h_img = 480
 
+	# argvs is sys.argv, builds the network then starts on the video if -fromfile is given
 	def __init__(self,argvs = []):
 		self.argv_parser(argvs)
 		self.build_networks()
 		if self.fromfile is not None: self.detect_from_file(self.fromfile)
+	# Reads the options 2 by 2: name then value
 	def argv_parser(self,argvs):
 		for i in range(1,len(argvs),2):
 			if argvs[i] == '-fromfile' : self.fromfile = argvs[i+1]
@@ -40,8 +52,10 @@ class YOLO_TF:
 				if argvs[i+1] == '1' :self.disp_console = True
 				else : self.disp_console = False
 
+	# Create the 32 layers and load the weights
 	def build_networks(self):
 		if self.disp_console : print("Building YOLO_small graph...")
+		# Input images, shape (batch, 448, 448, 3)
 		self.x = tf.placeholder('float32',[None,448,448,3])
 		self.conv_1 = self.conv_layer(1,self.x,64,7,2)
 		self.pool_2 = self.pooling_layer(2,self.conv_1,2,2)
@@ -74,31 +88,39 @@ class YOLO_TF:
 		self.fc_29 = self.fc_layer(29,self.conv_28,512,flat=True,linear=False)
 		self.fc_30 = self.fc_layer(30,self.fc_29,4096,flat=False,linear=False)
 		#skip dropout_31
+		# Last layer: 1470 = 7*7*20 classes + 7*7*2 confidences + 7*7*2*4 box values
 		self.fc_32 = self.fc_layer(32,self.fc_30,1470,flat=False,linear=True)
+		# Start tensorflow and read the trained weights, the random ones are replaced
 		self.sess = tf.Session()
 		self.sess.run(tf.initialize_all_variables())
 		self.saver = tf.train.Saver()
 		self.saver.restore(self.sess,self.weights_file)
 		if self.disp_console : print("Loading complete!" + '\n')
 
+	# One convolution with its bias and leaky relu. idx is only for the name, size is the side of the filter
 	def conv_layer(self,idx,inputs,filters,size,stride):
 		channels = inputs.get_shape()[3]
 		weight = tf.Variable(tf.truncated_normal([size,size,int(channels),filters], stddev=0.1))
 		biases = tf.Variable(tf.constant(0.1, shape=[filters]))
+		# Padding by hand to keep the same size when stride is 1
 		pad_size = size//2
 		pad_mat = np.array([[0,0],[pad_size,pad_size],[pad_size,pad_size],[0,0]])
 		inputs_pad = tf.pad(inputs,pad_mat)
 		conv = tf.nn.conv2d(inputs_pad, weight, strides=[1, stride, stride, 1], padding='VALID',name=str(idx)+'_conv')
 		conv_biased = tf.add(conv,biases,name=str(idx)+'_conv_biased')
 		if self.disp_console : print( '    Layer  %d : Type = Conv, Size = %d * %d, Stride = %d, Filters = %d, Input channels = %d' % (idx,size,size,stride,filters,int(channels)))
+		# Leaky relu: x when positive, 0.1 * x when negative
 		return tf.maximum(self.alpha*conv_biased,conv_biased,name=str(idx)+'_leaky_relu')
 
+	# Max pooling, divides the width and the height by stride
 	def pooling_layer(self,idx,inputs,size,stride):
 		if self.disp_console : print( '    Layer  %d : Type = Pool, Size = %d * %d, Stride = %d' % (idx,size,size,stride))
 		return tf.nn.max_pool(inputs, ksize=[1, size, size, 1],strides=[1, stride, stride, 1], padding='SAME',name=str(idx)+'_pool')
 
+	# Fully connected layer with hiddens outputs. flat is for the first one, linear removes the leaky relu for the last one
 	def fc_layer(self,idx,inputs,hiddens,flat = False,linear = False):
 		input_shape = inputs.get_shape().as_list()
+		# The weights expect the channels first so the axes are moved before flattening
 		if flat:
 			dim = input_shape[1]*input_shape[2]*input_shape[3]
 			inputs_transposed = tf.transpose(inputs,(0,3,1,2))
@@ -113,6 +135,7 @@ class YOLO_TF:
 		ip = tf.add(tf.matmul(inputs_processed,weight),biases)
 		return tf.maximum(self.alpha*ip,ip,name=str(idx)+'_fc')
 
+	# Detect the objects in one frame (np array from cv2, BGR) and show them
 	def detect_from_cvmat(self,img):
 		s = time.time()
 		self.h_img,self.w_img,_ = img.shape
@@ -120,6 +143,7 @@ class YOLO_TF:
 		img_RGB = cv2.cvtColor(img_resized,cv2.COLOR_BGR2RGB)
 		img_resized_np = np.asarray( img_RGB )
 		inputs = np.zeros((1,448,448,3),dtype='float32')
+		# Pixels from 0..255 to -1..1
 		inputs[0] = (img_resized_np/255.0)*2.0-1.0
 		in_dict = {self.x: inputs}
 		net_output = self.sess.run(self.fc_32,feed_dict=in_dict)
@@ -128,23 +152,27 @@ class YOLO_TF:
 		strtime = str(time.time()-s)
 		if self.disp_console : print( 'Elapsed time : ' + strtime + ' secs' + '\n')
 
+	# Read the video and run the detection on one frame out of 10
 	def detect_from_file(self,filename):
 		if self.disp_console : print ('Detect from ' + filename)
 		#img = cv2.imread(filename)
 		cap = cv2.VideoCapture(filename)
 		counter = 1
 
+		# frame is None after the last frame, detect_from_cvmat then fails on img.shape
 		while(cap.isOpened()):
 			ret, frame = cap.read()
 			counter = counter + 1
 			if counter % 10 == 0 :
 				self.detect_from_cvmat(frame)
 		    #cv2.imshow('frame',frame)
+			# q stops the video
 			if cv2.waitKey(1) & 0xFF == ord('q'):
 				break
 		#img = misc.imread(filename)
 		#self.detect_from_cvmat(img)
 
+	# Old test with a picture saved as text, does not match the current interpret_output and show_results
 	def detect_from_crop_sample(self):
 		self.w_img = 640
 		self.h_img = 420
@@ -161,36 +189,47 @@ class YOLO_TF:
 		img = cv2.imread('person.jpg')
 		self.show_results(self.boxes,img)
 
+	# Turn the 1470 numbers in a list of [class name, x center, y center, width, height, score], in pixels
+	# Boxes with the same object are removed with non maximum suppression
 	def interpret_output(self,output):
 		probs = np.zeros((7,7,2,20))
+		# Cutting the vector in 3 parts: classes, confidence of each box, boxes
 		class_probs = np.reshape(output[0:980],(7,7,20))
 		scales = np.reshape(output[980:1078],(7,7,2))
 		boxes = np.reshape(output[1078:],(7,7,2,4))
+		# Position of each cell, x and y are given inside their cell
 		offset = np.transpose(np.reshape(np.array([np.arange(7)]*14),(2,7,7)),(1,2,0))
 		boxes[:,:,:,0] += offset
 		boxes[:,:,:,1] += np.transpose(offset,(1,0,2))
 		boxes[:,:,:,0:2] = boxes[:,:,:,0:2] / 7.0
+		# The network gives the square root of the width and height
 		boxes[:,:,:,2] = np.multiply(boxes[:,:,:,2],boxes[:,:,:,2])
 		boxes[:,:,:,3] = np.multiply(boxes[:,:,:,3],boxes[:,:,:,3])
+		# From 0..1 to pixels
 		boxes[:,:,:,0] *= self.w_img
 		boxes[:,:,:,1] *= self.h_img
 		boxes[:,:,:,2] *= self.w_img
 		boxes[:,:,:,3] *= self.h_img
 
+		# Score of each class = probability of the class * confidence of the box
 		for i in range(2):
 			for j in range(20):
 				probs[:,:,i,j] = np.multiply(class_probs[:,:,j],scales[:,:,i])
 
+		# Keep the scores above the threshold
 		filter_mat_probs = np.array(probs>=self.threshold,dtype='bool')
 		filter_mat_boxes = np.nonzero(filter_mat_probs)
 		boxes_filtered = boxes[filter_mat_boxes[0],filter_mat_boxes[1],filter_mat_boxes[2]]
 		probs_filtered = probs[filter_mat_probs]
+		# argmax on True/False gives the first class above the threshold, not always the class of this score
 		classes_num_filtered = np.argmax(filter_mat_probs,axis=3)[filter_mat_boxes[0],filter_mat_boxes[1],filter_mat_boxes[2]]
+		# Best score first
 		argsort = np.array(np.argsort(probs_filtered))[::-1]
 		boxes_filtered = boxes_filtered[argsort]
 		probs_filtered = probs_filtered[argsort]
 		classes_num_filtered = classes_num_filtered[argsort]
 
+		# Remove a box when a better one covers the same place
 		for i in range(len(boxes_filtered)):
 			if probs_filtered[i] == 0 : continue
 			for j in range(i+1,len(boxes_filtered)):
@@ -206,13 +245,16 @@ class YOLO_TF:
 			result.append([self.classes[classes_num_filtered[i]],boxes_filtered[i][0],boxes_filtered[i][1],boxes_filtered[i][2],boxes_filtered[i][3],probs_filtered[i]])
 		return result
 
+	# Draw the boxes on a copy of the frame, then print, save or show depending on the options
 	def show_results(self,img,results):
 		img_cp = img.copy()
+		# Opened again for each frame, so only the last frame stays in the file
 		if self.filewrite_txt :
 			ftxt = open(self.tofile_txt,'w')
 		for i in range(len(results)):
 			x = int(results[i][1])
 			y = int(results[i][2])
+			# Half of the width and height because x and y are the center
 			w = int(results[i][3])//2
 			h = int(results[i][4])//2
 			if self.disp_console : print( '    class : ' + results[i][0] + ' , [x,y,w,h]=[' + str(x) + ',' + str(y) + ',' + str(int(results[i][3])) + ',' + str(int(results[i][4]))+'], Confidence = ' + str(results[i][5]))
@@ -232,6 +274,7 @@ class YOLO_TF:
 			if self.disp_console : print( '    txt file writed : ' + self.tofile_txt)
 			ftxt.close()
 
+	# Intersection over union of 2 boxes (x center, y center, width, height), 0 when they do not touch
 	def iou(self,box1,box2):
 		tb = min(box1[0]+0.5*box1[2],box2[0]+0.5*box2[2])-max(box1[0]-0.5*box1[2],box2[0]-0.5*box2[2])
 		lr = min(box1[1]+0.5*box1[3],box2[1]+0.5*box2[3])-max(box1[1]-0.5*box1[3],box2[1]-0.5*box2[3])
@@ -239,9 +282,11 @@ class YOLO_TF:
 		else : intersection =  tb*lr
 		return intersection / (box1[2]*box1[3] + box2[2]*box2[3] - intersection)
 
+	# Not written
 	def training(self): #TODO add training function!
 		return None
 
+# cap does not exist in this function, the script ends with a NameError
 def main(argvs):
 	yolo = YOLO_TF(argvs)
 	cap.release()
