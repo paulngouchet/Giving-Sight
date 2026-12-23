@@ -1,8 +1,11 @@
 import numpy as np
-import tensorflow as tf
+# This code is for tensorflow 1, this gives the same functions with tensorflow 2
+import tensorflow.compat.v1 as tf
+tf.disable_v2_behavior()
 import cv2
 import time
 import sys
+import os
 
 class YOLO_TF:
 	fromfile = None
@@ -23,12 +26,15 @@ class YOLO_TF:
 
 	w_img = 640
 	h_img = 480
+	frame_number = 0
 
 	def __init__(self,argvs = []):
 		self.argv_parser(argvs)
 		self.build_networks()
 		if self.fromfile is not None: self.detect_from_file(self.fromfile)
 	def argv_parser(self,argvs):
+		# The options go 2 by 2, a missing value was giving the next option as a value
+		if len(argvs) % 2 == 0: raise SystemExit('Each option needs a value, for example -fromfile video.mp4 -imshow 0')
 		for i in range(1,len(argvs),2):
 			if argvs[i] == '-fromfile' : self.fromfile = argvs[i+1]
 			if argvs[i] == '-tofile_img' : self.tofile_img = argvs[i+1] ; self.filewrite_img = True
@@ -129,26 +135,38 @@ class YOLO_TF:
 		if self.disp_console : print( 'Elapsed time : ' + strtime + ' secs' + '\n')
 
 	def detect_from_file(self,filename):
+		# New file for each video, show_results adds the detections of every frame
+		if self.filewrite_txt : open(self.tofile_txt,'w').close()
 		if self.disp_console : print ('Detect from ' + filename)
 		#img = cv2.imread(filename)
 		cap = cv2.VideoCapture(filename)
+		if not cap.isOpened():
+			raise IOError('Can not open the video ' + filename)
 		counter = 1
+		self.frame_number = 0
 
 		while(cap.isOpened()):
 			ret, frame = cap.read()
+			# No more frame, without this the last loop crashed on frame = None
+			if not ret:
+				break
 			counter = counter + 1
+			self.frame_number = counter - 1
 			if counter % 10 == 0 :
 				self.detect_from_cvmat(frame)
 		    #cv2.imshow('frame',frame)
 			if cv2.waitKey(1) & 0xFF == ord('q'):
 				break
+		# Moved from main(), cap only exists here
+		cap.release()
 		#img = misc.imread(filename)
 		#self.detect_from_cvmat(img)
 
 	def detect_from_crop_sample(self):
 		self.w_img = 640
 		self.h_img = 420
-		f = np.array(open('person_crop.txt','r').readlines(),dtype='float32')
+		with open('person_crop.txt','r') as crop_file:
+			f = np.array(crop_file.readlines(),dtype='float32')
 		inputs = np.zeros((1,448,448,3),dtype='float32')
 		for c in range(3):
 			for y in range(448):
@@ -157,9 +175,10 @@ class YOLO_TF:
 
 		in_dict = {self.x: inputs}
 		net_output = self.sess.run(self.fc_32,feed_dict=in_dict)
-		self.boxes, self.probs = self.interpret_output(net_output[0])
+		# interpret_output returns one list and show_results takes the image first
+		self.result = self.interpret_output(net_output[0])
 		img = cv2.imread('person.jpg')
-		self.show_results(self.boxes,img)
+		self.show_results(img,self.result)
 
 	def interpret_output(self,output):
 		probs = np.zeros((7,7,2,20))
@@ -185,7 +204,8 @@ class YOLO_TF:
 		filter_mat_boxes = np.nonzero(filter_mat_probs)
 		boxes_filtered = boxes[filter_mat_boxes[0],filter_mat_boxes[1],filter_mat_boxes[2]]
 		probs_filtered = probs[filter_mat_probs]
-		classes_num_filtered = np.argmax(filter_mat_probs,axis=3)[filter_mat_boxes[0],filter_mat_boxes[1],filter_mat_boxes[2]]
+		# The 4th index is the class of each score. argmax gave the first class above the threshold for all of them
+		classes_num_filtered = filter_mat_boxes[3]
 		argsort = np.array(np.argsort(probs_filtered))[::-1]
 		boxes_filtered = boxes_filtered[argsort]
 		probs_filtered = probs_filtered[argsort]
@@ -209,7 +229,7 @@ class YOLO_TF:
 	def show_results(self,img,results):
 		img_cp = img.copy()
 		if self.filewrite_txt :
-			ftxt = open(self.tofile_txt,'w')
+			ftxt = open(self.tofile_txt,'a')
 		for i in range(len(results)):
 			x = int(results[i][1])
 			y = int(results[i][2])
@@ -221,10 +241,14 @@ class YOLO_TF:
 				cv2.rectangle(img_cp,(x-w,y-h-20),(x+w,y-h),(125,125,125),-1)
 				cv2.putText(img_cp,results[i][0] + ' : %.2f' % results[i][5],(x-w+5,y-h-7),cv2.FONT_HERSHEY_SIMPLEX,0.5,(0,0,0),1)
 			if self.filewrite_txt :
-				ftxt.write(results[i][0] + ',' + str(x) + ',' + str(y) + ',' + str(w) + ',' + str(h)+',' + str(results[i][5]) + '\n')
+				ftxt.write(results[i][0] + ',' + str(x) + ',' + str(y) + ',' + str(w) + ',' + str(h)+',' + str(results[i][5]) + ',' + str(self.frame_number) + '\n')
 		if self.filewrite_img :
-			if self.disp_console : print( '    image file writed : ' + self.tofile_img)
-			cv2.imwrite(self.tofile_img,img_cp)
+			# One picture per frame: output.jpg gives output_000009.jpg, output_000019.jpg ...
+			name, extension = os.path.splitext(self.tofile_img)
+			name = '%s_%06d%s' % (name, self.frame_number, extension)
+			# imwrite only returns False when the folder does not exist
+			if not cv2.imwrite(name,img_cp): raise IOError('Can not write ' + name)
+			if self.disp_console : print( '    image file writed : ' + name)
 		if self.imshow :
 			cv2.imshow('YOLO_small detection',img_cp)
 			cv2.waitKey(1)
@@ -244,7 +268,6 @@ class YOLO_TF:
 
 def main(argvs):
 	yolo = YOLO_TF(argvs)
-	cap.release()
 	cv2.destroyAllWindows()
 	#cv2.waitKey(10000)
 	
